@@ -12,9 +12,17 @@ Prompt-free curvilinear-structure segmentation with a frozen SAM, in 2D and 3D.
 | Attribute decoder | centerline + radius + boundary SDF at 512, explicit tube rendering, zero-init residuals |
 | Precision term | Tversky, `w_prec=0.5, α=0.8, β=0.2` |
 | SWA | average of the last 5 validation snapshots |
-| Adaptive rank (deployment) | 18-image contribution spectrum → SVD output-subspace rank r≈0.40, **no layer deletion** |
-| Training-time adaptive scaling | not used |
+| Adaptive rank (**inference only**) | 18-image contribution spectrum → SVD output-subspace rank, r≈0.40; checkpoint untouched, **no retraining** |
+| Training-time ABM (FiLM) | implemented (`--use_adaptive_scale 1`), **not used in the released model** |
 | Layer deletion | not used |
+
+> **Naming note.** `r` is used for two different things:
+> * `--adapter_dim_ratio` — the adapter bottleneck ratio, **fixed at training time**;
+> * the **rank budget** — the fraction of each adapter's output subspace kept at
+>   **inference time** (1.0 = full rank, 0.40 = 40%).
+>
+> They are not interchangeable, and the rank budget can only be applied to a
+> checkpoint whose `--adapter_dim_ratio` matches.
 
 ## 2. Final 2D results (1 seed, 18 training images)
 
@@ -22,10 +30,12 @@ Prompt-free curvilinear-structure segmentation with a frozen SAM, in 2D and 3D.
 |---|---:|---:|---:|
 | v16 baseline | 0.7213 | 0.5056 | 10.03 M |
 | **CurviSAM (final)** | **0.7295** | **0.5398** | 10.03 M |
-| + SVD rank 0.40 | 0.7284 | 0.5382 | 7.23 M (−28%) |
+| + SVD rank 0.40 (inference) | 0.7284 | 0.5382 | 7.23 M (−28%) |
 
 DSCA = Base-Unseen (coronary DSA), ROAD = Novel-Unseen (retinal arteries).
 Dice at threshold 0.5, no test-time adaptation. Total trainable parameters: 17.28 M (5.31% of the backbone).
+The SVD row is produced at inference from the **same** checkpoint; it is a
+deployment option, not a separately trained model.
 
 ## 3. Repository
 
@@ -53,16 +63,40 @@ python eval_dice.py --data_root ../datasets/DSCA \
   --trained_weights work/swa.pth --output_dir results/DSCA --use_sdf 1
 ```
 
-### Adaptive rank at deployment
+### Adaptive rank at deployment (inference only)
 
 `rank_calib.py` computes the per-adapter contribution spectrum from the 18
-training images; `rank_v2.py` applies it. SVD rank reduction is lossless and is
-the recommended setting; `mask` is kept for comparison only.
+training images; `rank_v2.py` applies it **without any training**: the low-rank
+projection is folded into each adapter's `up_proj`, or low-contribution channels
+are masked. The checkpoint itself is not modified. SVD rank reduction is the
+recommended setting; `mask` is kept for comparison only.
 
 ```bash
+TASKS="svd:importance:1.0:DSCA,svd:importance:0.7:DSCA,svd:importance:0.4:DSCA"
+TASKS="$TASKS,svd:importance:1.0:ROAD,svd:importance:0.7:ROAD,svd:importance:0.4:ROAD"
+
 python rank_v2.py --ckpt work/swa.pth --use_sdf 1 --adapter_dim_ratio 0.1 \
-  --tasks "svd:importance:0.40:DSCA,svd:importance:0.40:ROAD"
+  --tasks "$TASKS"
 ```
+
+Each task is `pruner:allocator:budget:dataset`; `budget` is the fraction of the
+adapter rank kept (1.0 = full rank). The command re-calibrates once and then
+evaluates every budget, so a full budget-vs-Dice curve costs one calibration.
+
+### Two different "adaptive" mechanisms — do not confuse them
+
+| | Deployment rank calibration | Training-time ABM (FiLM) |
+|---|---|---|
+| When | inference only | training |
+| What | per-adapter rank `k_l` from the 18-image contribution spectrum; SVD projection folded into `up_proj` | per-image, per-layer gains `γ` on the `r` bottleneck channels of Adapter-I |
+| Code | `rank_calib.py`, `rank_v2.py` | `--use_adaptive_scale 1` in `train_sam.py` |
+| Retraining | none; checkpoint untouched | required |
+| Released model | used (rank ≈ 0.40 recommended) | **not used** |
+
+`rank_calib.build()` constructs the model with `use_adaptive_scale=False`, so
+`rank_v2.py` must be run on a checkpoint trained with ABM off. To rank-prune an
+ABM-on checkpoint, add a `--use_adaptive_scale` flag to both the builder and the
+CLI so the FiLM weights are loaded.
 
 ## 5. 3D
 
@@ -78,6 +112,10 @@ python scripts/train_fewshot.py --data-dir data/tof_mra_08mm \
   --epochs 40 --lr 1e-3 --adapter-lr 3e-4 --run-name tof08_attr
 python scripts/rank_calib_3d.py --run-dir runs/tof08_attr --budgets 1.0,0.6,0.4
 ```
+
+`rank_calib_3d.py` is the 3D counterpart of the deployment rank calibration: it
+compares the full adapter with rank-reduced variants at inference and writes the
+budget sweep next to the run, with the same "no retraining" contract.
 
 ## 6. Data layout
 
