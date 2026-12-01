@@ -4,9 +4,12 @@ Protocol (identical to the CurviSAM/v17 protocol so numbers stay comparable):
 single forward pass, logits bilinearly resized to the original image size,
 ``sigmoid > 0.5``, no TTA, no post-processing.
 
-Reported: Dice, IoU, clDice (centerline) and HD95 (in native-resolution pixels).
-The centerline is obtained with ``cv2.ximgproc.thinning`` when available and
-``skimage.morphology.skeletonize`` otherwise.
+Reported: Dice, IoU, clDice and HD95 (in native-resolution pixels).
+clDice is the Dice coefficient between the two skeletons, the definition used
+in the paper's tables: prediction and ground truth are each reduced to a
+one-pixel centerline with ``cv2.ximgproc.thinning`` (``skimage.morphology.
+skeletonize`` as a fallback) and the Dice of the two skeleton masks is taken.
+This is not the topology-aware Tprec/Tsens variant.
 """
 
 import argparse
@@ -117,13 +120,19 @@ def _thin(binary_u8):
 
 
 def cldice_metric(pred_bin, true_bin):
+    """Dice between the skeletonized prediction and ground truth.
+
+    Both masks are thinned to one-pixel centerlines and the Dice coefficient
+    is computed on the two skeleton masks, which is the definition used in the
+    paper's tables (not the topology-aware Tprec/Tsens variant).
+    """
     sp = _thin(pred_bin.astype(np.uint8))
     sg = _thin(true_bin.astype(np.uint8))
-    if sp.sum() == 0 or sg.sum() == 0:
+    denom = int(sp.sum()) + int(sg.sum())
+    if denom == 0:
         return 0.0
-    tprec = (sp * true_bin).sum() / (sp.sum() + 1e-6)
-    tsens = (sg * pred_bin).sum() / (sg.sum() + 1e-6)
-    return float(2 * tprec * tsens / (tprec + tsens + 1e-6))
+    inter = int(np.logical_and(sp, sg).sum())
+    return float(2 * inter / (denom + 1e-6))
 
 
 def hd95_metric(pred_bin, true_bin):
@@ -246,7 +255,7 @@ def evaluate(args):
         f"Std Dice : {np.std(dices):.4f}",
         f"Pooled Dice (micro): {pooled:.4f}",
         f"Mean IoU: {np.mean(ious):.4f}",
-        f"Mean clDice (centerline): {np.mean(cldices):.4f}",
+        f"Mean clDice (skeleton Dice): {np.mean(cldices):.4f}",
         f"Mean HD95 (px): {np.nanmean(hds):.4f}",
         f"Mean Dice (GT = 255 only): {np.mean(dices255):.4f}",
     ]
