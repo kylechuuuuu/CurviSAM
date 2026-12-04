@@ -1,4 +1,4 @@
-# CurviSAM
+# CurveDUO
 
 Prompt-free curvilinear-structure segmentation with a frozen SAM, in 2D and 3D.
 
@@ -29,7 +29,7 @@ Prompt-free curvilinear-structure segmentation with a frozen SAM, in 2D and 3D.
 | Model | DSCA | ROAD | Adapter params |
 |---|---:|---:|---:|
 | v16 baseline | 0.7213 | 0.5056 | 10.03 M |
-| **CurviSAM (final)** | **0.7295** | **0.5398** | 10.03 M |
+| **CurveDUO (final)** | **0.7295** | **0.5398** | 10.03 M |
 | + SVD rank 0.40 (inference) | 0.7284 | 0.5382 | 7.23 M (−28%) |
 
 DSCA = Base-Unseen (coronary DSA), ROAD = Novel-Unseen (retinal arteries).

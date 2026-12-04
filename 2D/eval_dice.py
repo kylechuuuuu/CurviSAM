@@ -1,6 +1,6 @@
 """Evaluation for tpami_sacm.
 
-Protocol (identical to the CurviSAM/v17 protocol so numbers stay comparable):
+Protocol (identical to the CurveDUO/v17 protocol so numbers stay comparable):
 single forward pass, logits bilinearly resized to the original image size,
 ``sigmoid > 0.5``, no TTA, no post-processing.
 
