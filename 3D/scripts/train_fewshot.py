@@ -48,7 +48,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--run-name", default=None)
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--n-test", type=int, default=10, help="0 = all held-out volumes")
-    p.add_argument("--variant", choices=["zero", "dec", "dla", "full", "frozen", "adapt"], default="dla")
+    p.add_argument("--variant", choices=["zero", "dec", "dla", "full", "frozen", "adapt", "int", "ext"], default="dla")
     p.add_argument("--init-from", default="", help="load a previous best.pth before training")
     p.add_argument("--decoder", choices=["transformer", "conv3d", "conv3d_attr"], default="transformer")
     p.add_argument("--conv-stem", type=int, default=1)
@@ -196,7 +196,7 @@ def main() -> None:
                       train_time_sec=0.0, eval_time_sec=round(time.time() - t0, 1),
                       trainable_params=0)
     else:
-        use_adapters = args.variant in ("dla", "full", "adapt")
+        use_adapters = args.variant in ("dla", "full", "adapt", "int", "ext")
         train_dec = args.variant != "adapt"
         if args.decoder in ("conv3d", "conv3d_attr"):
             params, n_train, n_total = trainable_conv(
@@ -213,6 +213,10 @@ def main() -> None:
                 full=(args.variant == "full"))
         if not use_adapters:
             model.set_dla(False)
+        if args.variant == "int":
+            model.image_encoder.external_enabled = False
+        elif args.variant == "ext":
+            model.image_encoder.internal_enabled = False
         print(f"[train] variant={args.variant} trainable={n_train/1e6:.2f}M / {n_total/1e6:.2f}M "
               f"| k={len(train_cases)} test={len(test_cases)} epochs={args.epochs}")
 

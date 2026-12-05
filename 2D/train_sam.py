@@ -118,6 +118,7 @@ def encode_and_decode(sam, images):
         multimask_output=False,
         adapter_features=adapter_features,
         detail_features=detail,
+        images=x,
     )
 
 
@@ -150,7 +151,29 @@ def train(args):
         adaptive_mode=args.adaptive_mode,
         adaptive_separate=bool(args.adaptive_separate),
         adaptive_scope=args.adaptive_scope,
+        use_layer_gate=bool(args.use_layer_gate),
+        layer_gate_budget=args.layer_gate_budget,
+        layer_gate_hidden=args.layer_gate_hidden,
+        use_layer_scale=bool(args.use_layer_scale),
+        layer_scale_init=args.layer_scale_init,
+        use_adapter_conv=bool(args.use_adapter_conv),
+        use_attn_lora=bool(args.use_attn_lora),
+        attn_lora_rank=args.attn_lora_rank,
+        use_external_adapter=bool(args.use_external_adapter),
+        use_internal_adapter=bool(args.use_internal_adapter),
+        use_adapter_skip=bool(args.use_adapter_skip),
+        adapter_skip_uniform=bool(args.adapter_skip_uniform),
+        curve_mode=args.curve_mode,
+        adapter_use_feat=bool(args.adapter_use_feat),
+        adapter_feat_kind=args.adapter_feat_kind,
     )
+    if args.init_weights:
+        _sd = torch.load(args.init_weights, map_location="cpu")
+        if isinstance(_sd, dict) and "model_state_dict" in _sd:
+            _sd = _sd["model_state_dict"]
+        _miss = sam.load_state_dict(_sd, strict=False)
+        logging.info(f"Init weights {args.init_weights}: "
+                     f"missing={len(_miss.missing_keys)} unexpected={len(_miss.unexpected_keys)}")
     sam.to(device)
 
     topk_gate = None
@@ -169,12 +192,24 @@ def train(args):
     logging.info(f"Total parameters: {total_params:,}")
 
     for name, param in sam.image_encoder.named_parameters():
-        if "adapter" not in name and "adaptive_scale" not in name:
+        if ("adapter" not in name and "adaptive_scale" not in name
+                and "layer_gate" not in name and "layer_scale" not in name
+                and "lora" not in name):
             param.requires_grad = False
     for param in sam.prompt_encoder.parameters():
         param.requires_grad = False
     for param in sam.mask_decoder.parameters():
         param.requires_grad = True
+    if args.train_scope == "curve_adapter":
+        for param in sam.image_encoder.parameters():
+            param.requires_grad = False
+        for param in sam.mask_decoder.parameters():
+            param.requires_grad = False
+        adapter_mod = getattr(sam.mask_decoder, "curve_adapter", None)
+        if adapter_mod is None:
+            raise RuntimeError("--train_scope curve_adapter needs --curve_mode adapter")
+        for param in adapter_mod.parameters():
+            param.requires_grad = True
 
     total_params, trainable_params = count_parameters(sam)
     logging.info(f"Trainable parameters: {trainable_params:,} "
@@ -207,8 +242,11 @@ def train(args):
     adapter_params, decoder_params = [], []
     gate_params = list(topk_gate.parameters()) if topk_gate is not None else []
     gate_ids = {id(p) for p in gate_params}
+    ls_params = ([sam.image_encoder.layer_scale]
+                 if getattr(sam.image_encoder, "layer_scale", None) is not None else [])
     for name, param in sam.image_encoder.named_parameters():
-        if ("adapter" in name or "adaptive_scale" in name) and param.requires_grad:
+        if ("adapter" in name or "adaptive_scale" in name
+                or "lora" in name) and param.requires_grad:
             if id(param) not in gate_ids:
                 adapter_params.append(param)
     for param in sam.mask_decoder.parameters():
@@ -221,6 +259,9 @@ def train(args):
     ]
     if gate_params:
         groups.append({"params": gate_params, "lr": args.topk_lr, "weight_decay": 0.0})
+    if ls_params:
+        groups.append({"params": ls_params, "lr": args.layer_scale_lr, "weight_decay": 0.0})
+    groups = [g for g in groups if len(g["params"]) > 0]
     optimizer = optim.AdamW(groups)
     if args.scheduler == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -315,6 +356,13 @@ def train(args):
                 int_std, ext_std = film_mod.stats()
                 logging.info(f"  adaptive FiLM: std_across_images int={int_std:.4f} "
                              f"ext={ext_std:.4f}  (collapsed if <0.02)")
+            if getattr(sam.image_encoder, "layer_gate", None) is not None:
+                mg, sdg = sam.image_encoder.layer_gate.stats()
+                logging.info(f"  layer gate: mean={mg:.3f} std_across_images={sdg:.4f}")
+            if getattr(sam.image_encoder, "layer_scale", None) is not None:
+                ls = sam.image_encoder.layer_scale.detach().float()
+                logging.info(f"  layer scale: mean={ls.mean():.4f} min={ls.min():.4f} "
+                             f"max={ls.max():.4f} std={ls.std():.4f}")
             if scale_mod is not None:
                 int_m, ext_m, std = scale_mod.stats()
                 logging.info(f"  adaptive scale: int={int_m:.4f} ext={ext_m:.4f} std={std:.4f}")
@@ -322,7 +370,7 @@ def train(args):
                 sel_int, sel_ext = topk_gate.selected()
                 logging.info(f"  top-K selected int={sel_int} ext={sel_ext}")
 
-            if f1 > best_f1:
+            if f1 > best_f1 and args.save_best:
                 best_f1 = f1
                 torch.save({
                     "epoch": epoch,
@@ -342,8 +390,9 @@ def train(args):
         if scheduler is not None:
             scheduler.step()
 
-    # always keep the final weights for weight averaging / diagnostics
-    torch.save({
+    # final weights (optional)
+    if args.save_last:
+        torch.save({
         "epoch": args.epochs - 1,
         "model_state_dict": sam.state_dict(),
         "best_f1": best_f1,
@@ -367,6 +416,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train SAM with v17 attribute decoder")
     parser.add_argument("--data_root", type=str, default="./datasets/eee")
     parser.add_argument("--checkpoint", type=str, default="./sam_pth/sam_vit_l_0b3195.pth")
+    parser.add_argument("--init_weights", type=str, default="")
+    parser.add_argument("--train_scope", type=str, default="all",
+                        choices=["all", "curve_adapter"])
+    parser.add_argument("--curve_mode", type=str, default="integrated",
+                        choices=["integrated", "adapter", "fusion", "aux", "split", "indep", "fig"])
+    parser.add_argument("--adapter_use_feat", type=int, default=1)
+    parser.add_argument("--adapter_feat_kind", type=str, default="src",
+                        choices=["src", "up"])
     parser.add_argument("--output_weights", type=str, default="best_model.pth")
     parser.add_argument("--last_weights", type=str, default="last_model.pth")
     parser.add_argument("--batch_size", type=int, default=1)
@@ -405,6 +462,28 @@ if __name__ == "__main__":
     parser.add_argument("--adaptive_scope", type=str, default="int",
                         choices=["int", "both"],
                         help="int: modulate only Adapter-I (external stays 1.0)")
+    parser.add_argument("--use_layer_gate", type=int, default=0,
+                        help="1 = per-image gate over all 48 adapters")
+    parser.add_argument("--layer_gate_budget", type=float, default=0.5,
+                        help="fraction of adapters kept active per image")
+    parser.add_argument("--layer_gate_hidden", type=int, default=32)
+    parser.add_argument("--use_layer_scale", type=int, default=0,
+                        help="1 = learnable per-adapter LayerScale on the adapter branch")
+    parser.add_argument("--layer_scale_init", type=float, default=0.1)
+    parser.add_argument("--layer_scale_lr", type=float, default=3e-3)
+    parser.add_argument("--use_adapter_conv", type=int, default=0,
+                        help="1 = 3x3 depthwise conv inside the adapter bottleneck")
+    parser.add_argument("--use_attn_lora", type=int, default=0,
+                        help="1 = low-rank update on attention qkv/proj")
+    parser.add_argument("--attn_lora_rank", type=int, default=32)
+    parser.add_argument("--use_external_adapter", type=int, default=1,
+                        help="0 = drop the 24 post-block adapters (+ decoder skip)")
+    parser.add_argument("--use_internal_adapter", type=int, default=1,
+                        help="0 = drop the 24 in-block adapters")
+    parser.add_argument("--adapter_skip_uniform", type=int, default=0,
+                        help="1 = uniform instead of softmax weights in decoder adapter fusion")
+    parser.add_argument("--use_adapter_skip", type=int, default=1,
+                        help="0 = keep external adapters but drop the decoder skip fusion")
     parser.add_argument("--adaptive_reg", type=float, default=0.01,
                         help="L2 budget on the FiLM modulation (film mode); "
                              "budget weight on (s-1)^2 in scale/gate mode")
@@ -412,6 +491,8 @@ if __name__ == "__main__":
                         help="weight of the anti-collapse variance term")
     parser.add_argument("--adaptive_target_std", type=float, default=0.05,
                         help="required std of mean(gamma) across images")
+    parser.add_argument("--save_best", type=int, default=1)
+    parser.add_argument("--save_last", type=int, default=1)
     parser.add_argument("--swa_last", type=int, default=0,
                         help=">0 = average the last K validation snapshots into --swa_weights")
     parser.add_argument("--swa_weights", type=str, default="swa_model.pth")

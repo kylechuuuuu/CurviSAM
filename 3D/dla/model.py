@@ -124,6 +124,8 @@ class ImageEncoderViT3D_DLA(ImageEncoderViT3D):
         super().__init__(**kwargs)
         dim, depth = kwargs["embed_dim"], kwargs["depth"]
         self.dla_enabled = True
+        self.internal_enabled = True
+        self.external_enabled = True
         self.ext_levels = tuple(int(i) for i in ext_levels)
         # level 1: internal, every block
         self.internal_adapters = nn.ModuleList([Adapter3D(dim, adapter_ratio) for _ in range(depth)])
@@ -140,8 +142,9 @@ class ImageEncoderViT3D_DLA(ImageEncoderViT3D):
         for i, blk in enumerate(self.blocks):
             x = blk(x)
             if self.dla_enabled:
-                x = x + self.internal_adapters[i](x)
-                if i in ext:
+                if self.internal_enabled:
+                    x = x + self.internal_adapters[i](x)
+                if self.external_enabled and i in ext:
                     k = ext[i]
                     delta = self.external_adapters[k](self.external_norms[k](x))
                     x = x + delta

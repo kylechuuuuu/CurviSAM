@@ -38,6 +38,39 @@ TOF-MRA 0.8 mm, k=10 labelled volumes, 40 epochs, no prompt:
   output rank flips 4.8e-7 of the voxels (adapter parameters -25%).
 - Use 0.8 mm data. At 1.5 mm every variant underfits (Dice <= 0.13).
 
+## Component ablation and third-party backbones (new)
+
+`train_fewshot.py --variant {dla,int,ext}` controls the two adapter levels
+(`int` = internal only, `ext` = external only). `train_long.py --variant
+{dla,int,ext,nogeo}` uses the 240-epoch recipe of the paper table (`nogeo` =
+no attribute decoder). `train_backbone.py` attaches the same adapters to
+multi-scale backbones (STU-Net, MedNeXt, SwinUNETR, SUPREM), and `--attr 1`
+adds the centreline / width attribute decoder.
+
+Component ablation (TOF-MRA, 18 training volumes, 240 epochs; Dice %):
+
+| config | TOF-MRA | COSTA | TopBrain |
+|---|---:|---:|---:|
+| full (DLA + attribute) | 84.50 | 79.51 | 80.03 |
+| w/o Adapter-I | 84.45 | 79.38 | 80.47 |
+| w/o Adapter-E | 84.39 | 80.03 | 81.09 |
+| w/o geometry | 83.93 | 79.33 | 79.66 |
+
+In 3D the adapters are within noise (about +/-0.1 Dice); geometry is the only
+consistent gain (Dice +0.57 on TOF-MRA, clDice +1.7 to +2.2).
+
+Third-party backbones (TOF-MRA, k=10 labelled volumes, 40 epochs; Dice %):
+
+| backbone | decoder only | + Adapter-I | DLA | DLA + attribute |
+|---|---:|---:|---:|---:|
+| STU-Net | 65.42 | 65.37 | 65.37 | 70.11 |
+| MedNeXt | 57.04 | 57.21 | 57.29 | 67.24 |
+| SwinUNETR | 63.05 | 63.01 | 63.12 | 68.06 |
+| SUPREM | 63.81 | 63.77 | 63.89 | - |
+
+Dual-level adapters do not transfer (<= 0.25 Dice), whereas the attribute
+decoder transfers strongly (+4.6 to +10.0).
+
 ## Usage
 
 ```bash

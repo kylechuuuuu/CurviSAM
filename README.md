@@ -117,7 +117,43 @@ python scripts/rank_calib_3d.py --run-dir runs/tof08_attr --budgets 1.0,0.6,0.4
 compares the full adapter with rank-reduced variants at inference and writes the
 budget sweep next to the run, with the same "no retraining" contract.
 
-## 6. Data layout
+## 6. Pluggable attribute decoder (new)
+
+The centreline / width branch can be attached to the decoder in several ways.
+All variants share the same frozen encoder; only the zero-initialised residual
+and its injection point differ.
+
+| `--curve_mode` | injection point | residual form |
+|---|---|---|
+| `integrated` | 512 attribute features | original v17 decoder (`geo_fuse` + `fusion_head` + `refiner`) |
+| `adapter` | mask logits | tube render -> `mask = base + dmask` (add `--adapter_use_feat 1` for the 1/4 feature hook) |
+| `fusion` | `upscaled_embedding` | tube render -> `f = f + df` |
+| `split` | `upscaled_embedding` | centre and width get **separate** residuals |
+| `indep` | `upscaled_embedding` | encoder-token-only branches (0.04 M) |
+| `fig` | `upscaled_embedding` | two attribute decoders (0.48 M) |
+| `aux` | none | heads supervised only, discarded at inference |
+
+All residuals are zero-initialised, so inserting or removing the adapter is an
+exact no-op at initialisation. The encoder dual-level adapters are unchanged.
+`--adapter_feat_kind {src,up}` selects the 1/4 token feature or the 256-res
+decoder feature; attribute losses are detached from the trunk.
+
+Core 5-domain Dice (mean of 2 seeds where available; DSCA / ROAD / FIVES / XCAD / CRACK):
+
+| variant | DSCA | ROAD | mean |
+|---|---:|---:|---:|
+| `adapter` + 1/4 feat (`ad_ft2`) | 72.74 | **54.42** | **70.28** |
+| `adapter` (`ad_img`) | 71.25 | 54.02 | 70.24 |
+| `fig` (encoder-only, 0.48 M) | 72.02 | 51.10 | 69.78 |
+| `split` | 72.01 | 52.64 | 69.68 |
+| `integrated` (released v17) | 72.07 | 51.81 | 69.54 |
+| `aux` (no injection) | 72.68 | 50.68 | — |
+
+The same plug-ins are available in 3D (`3D/scripts/train_fewshot.py --variant
+{int,ext}`, `3D/scripts/train_long.py --variant {dla,int,ext,nogeo}`, and
+`3D/scripts/train_backbone.py --attr 1` for third-party backbones).
+
+## 7. Data layout
 
 ```
 datasets/

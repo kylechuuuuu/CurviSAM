@@ -174,6 +174,252 @@ def soft_distance(center_logits: torch.Tensor, iters: int = 16) -> torch.Tensor:
     return dist * cov + (1.0 - cov) * float(iters)
 
 
+class CurveAdapter(nn.Module):
+    """Pluggable centerline + width adapter.
+
+    Interface (attach to the output of *any* mask decoder)::
+
+        masks = base_logits + CurveAdapter(base_logits, image, feat)
+
+    The adapter owns its raw-image stem, so it needs nothing but the base mask
+    logits and the input image.  ``feat`` is an optional decoder feature map
+    (1/4 resolution, ``transformer_dim`` channels) used as a hook.  Both the
+    geometric residual and the tube residual are zero-initialised, so inserting
+    the adapter is an exact no-op at initialisation.
+    """
+
+    def __init__(self, attr_dim: int = 32, head_dim: int = 32, feat_dim: int = 0,
+                 max_radius: float = 16.0, tau: float = 0.5, use_ibn: bool = True,
+                 act: Type[nn.Module] = nn.GELU) -> None:
+        super().__init__()
+        self.max_radius = max_radius
+        self.tau = tau
+        self.stem = DetailStem(3, width=32, out256=64, out512=32, act=act,
+                               ibnorm=use_ibn)
+        self.base_proj = nn.Sequential(
+            nn.Conv2d(1, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+        )
+        in_ch = 64 + attr_dim + (attr_dim if feat_dim else 0)
+        self.fuse = nn.Sequential(
+            nn.Conv2d(in_ch, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+            nn.Conv2d(attr_dim, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+        )
+        self.feat_proj = None
+        if feat_dim:
+            self.feat_proj = nn.Sequential(
+                nn.Conv2d(feat_dim, attr_dim, 1),
+                IBNorm2d(attr_dim, use_ibn), act(),
+            )
+        self.up = nn.Sequential(
+            nn.Conv2d(attr_dim * 2, attr_dim, 3, padding=1),
+            LayerNorm2d(attr_dim), act(),
+            nn.Conv2d(attr_dim, attr_dim, 3, padding=1), act(),
+        )
+        self.head_stem = nn.Sequential(
+            nn.Conv2d(attr_dim, head_dim, 3, padding=1), act(),
+        )
+        self.branch_center = nn.Conv2d(head_dim, 1, 1)
+        self.branch_width = nn.Conv2d(head_dim, 1, 1)
+        self.geo_fuse = ConvHead(4, head_dim, 1, 1, act, False, zero_init=True)
+        self.residual = ConvHead(attr_dim + 6, head_dim, 1, 1, act, False,
+                                 zero_init=True)
+
+    def forward(self, base_logits: torch.Tensor, image: torch.Tensor,
+                feat: torch.Tensor = None) -> Dict[str, torch.Tensor]:
+        d256, d512 = self.stem(image)
+        size256 = d256.shape[-2:]
+        base = F.interpolate(base_logits, size=size256, mode="bilinear",
+                             align_corners=False)
+        parts = [d256, self.base_proj(base)]
+        if self.feat_proj is not None and feat is not None:
+            f = self.feat_proj(feat)
+            if f.shape[-2:] != size256:
+                f = F.interpolate(f, size=size256, mode="bilinear",
+                                  align_corners=False)
+            parts.append(f)
+        f256 = self.fuse(torch.cat(parts, dim=1))
+
+        hi = F.interpolate(f256, scale_factor=2, mode="bilinear",
+                           align_corners=False)
+        if d512.shape[-2:] != hi.shape[-2:]:
+            d512 = F.interpolate(d512, size=hi.shape[-2:], mode="bilinear",
+                                 align_corners=False)
+        f512 = self.up(torch.cat([hi, d512], dim=1))
+
+        h = self.head_stem(f512)
+        center = self.branch_center(h)
+        width_log = self.branch_width(h)
+        radius = torch.expm1(width_log).clamp(min=0.0, max=self.max_radius)
+        dist = soft_distance(center, iters=int(self.max_radius))
+        render = torch.sigmoid((radius - dist) / self.tau)
+        geo = self.geo_fuse(torch.cat([center, width_log, dist, render], dim=1))
+
+        base512 = F.interpolate(base_logits, size=f512.shape[-2:], mode="bilinear",
+                                align_corners=False)
+        masks = base512 + self.residual(torch.cat(
+            [f512, base512, center, width_log, dist, render, geo], dim=1))
+        return {"masks": masks, "skeleton": center, "width": width_log}
+
+class CurveFusionAdapter(nn.Module):
+    """Skeleton/width branch fused as a *feature* residual.
+
+    Injected at exactly the same point as the dual-level adapter features
+    (``upscaled_embedding``), so the region hypernetwork sees the geometric
+    evidence before it produces the mask.  The residual is zero-initialised:
+    at init the decoder is bit-identical to the plain region decoder.
+    """
+
+    def __init__(self, feat_dim: int = 32, attr_dim: int = 32, head_dim: int = 32,
+                 max_radius: float = 16.0, tau: float = 0.5, use_ibn: bool = True,
+                 act: Type[nn.Module] = nn.GELU) -> None:
+        super().__init__()
+        self.feat_dim = feat_dim
+        self.max_radius = max_radius
+        self.tau = tau
+        self.stem = DetailStem(3, width=32, out256=64, out512=32, act=act,
+                               ibnorm=use_ibn)
+        self.fuse = nn.Sequential(
+            nn.Conv2d(64 + feat_dim, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+            nn.Conv2d(attr_dim, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+        )
+        self.head_stem = nn.Sequential(
+            nn.Conv2d(attr_dim, head_dim, 3, padding=1), act(),
+        )
+        self.branch_center = nn.Conv2d(head_dim, 1, 1)
+        self.branch_width = nn.Conv2d(head_dim, 1, 1)
+        self.residual = ConvHead(attr_dim + 4, head_dim, feat_dim, 1, act, False,
+                                 zero_init=True)
+
+    def forward(self, feat: torch.Tensor, image: torch.Tensor):
+        d256, _ = self.stem(image)
+        if d256.shape[-2:] != feat.shape[-2:]:
+            d256 = F.interpolate(d256, size=feat.shape[-2:], mode="bilinear",
+                                 align_corners=False)
+        # attribute losses must not reshape the trunk (detach_aux semantics)
+        f = self.fuse(torch.cat([d256, feat.detach()], dim=1))
+        h = self.head_stem(f)
+        center = self.branch_center(h)
+        width_log = self.branch_width(h)
+        radius = torch.expm1(width_log).clamp(min=0.0, max=self.max_radius)
+        dist = soft_distance(center, iters=int(self.max_radius))
+        render = torch.sigmoid((radius - dist) / self.tau)
+        delta = self.residual(torch.cat([f, center, width_log, dist, render], dim=1))
+        return feat + delta, center, width_log
+
+class CurveSplitAdapter(nn.Module):
+    """Centerline and width injected *independently* at the adapter-fusion point.
+
+    Unlike :class:`CurveFusionAdapter` there is no ``sigmoid((r-d)/tau)`` tube
+    render: each head owns its own zero-initialised feature residual, so the
+    two attributes can contribute (or be ablated) separately.
+    """
+
+    def __init__(self, feat_dim: int = 32, attr_dim: int = 32, head_dim: int = 32,
+                 use_ibn: bool = True, act: Type[nn.Module] = nn.GELU) -> None:
+        super().__init__()
+        self.feat_dim = feat_dim
+        self.stem = DetailStem(3, width=32, out256=64, out512=32, act=act,
+                               ibnorm=use_ibn)
+        self.fuse = nn.Sequential(
+            nn.Conv2d(64 + feat_dim, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+            nn.Conv2d(attr_dim, attr_dim, 3, padding=1),
+            IBNorm2d(attr_dim, use_ibn), act(),
+        )
+        self.head_stem = nn.Sequential(
+            nn.Conv2d(attr_dim, head_dim, 3, padding=1), act(),
+        )
+        self.branch_center = nn.Conv2d(head_dim, 1, 1)
+        self.branch_width = nn.Conv2d(head_dim, 1, 1)
+        self.res_center = ConvHead(attr_dim + 1, head_dim, feat_dim, 1, act, False,
+                                   zero_init=True)
+        self.res_width = ConvHead(attr_dim + 1, head_dim, feat_dim, 1, act, False,
+                                  zero_init=True)
+
+    def forward(self, feat: torch.Tensor, image: torch.Tensor):
+        d256, _ = self.stem(image)
+        if d256.shape[-2:] != feat.shape[-2:]:
+            d256 = F.interpolate(d256, size=feat.shape[-2:], mode="bilinear",
+                                 align_corners=False)
+        f = self.fuse(torch.cat([d256, feat.detach()], dim=1))
+        h = self.head_stem(f)
+        center = self.branch_center(h)
+        width_log = self.branch_width(h)
+        delta = self.res_center(torch.cat([f, center], dim=1)) + \
+            self.res_width(torch.cat([f, width_log], dim=1))
+        return feat + delta, center, width_log
+
+class AttrResidualBranch(nn.Module):
+    """One attribute branch: encoder tokens -> (attribute map, zero-init residual).
+
+    The branch consumes the decoder's encoder tokens (no raw image, no separate
+    stem), predicts one attribute, and emits a feature residual that is added
+    on its own at the adapter-fusion point.  Two branches are never concatenated.
+    """
+
+    def __init__(self, in_ch: int = 256, hidden: int = 64, out_ch: int = 32,
+                 act: Type[nn.Module] = nn.GELU) -> None:
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv2d(in_ch, hidden, 1), LayerNorm2d(hidden), act(),
+        )
+        self.head = nn.Conv2d(hidden, 1, 1)
+        self.res = nn.Sequential(
+            nn.Conv2d(hidden, out_ch, 1), act(), nn.Conv2d(out_ch, out_ch, 1),
+        )
+        nn.init.zeros_(self.res[-1].weight)
+        nn.init.zeros_(self.res[-1].bias)
+
+    def forward(self, tokens: torch.Tensor):
+        h = self.proj(tokens)
+        return self.head(h), self.res(h)
+
+class FigAttrBranch(nn.Module):
+    """Center/width decoder as drawn in the architecture figure.
+
+    Consumes the image-encoder output (64x64x256), runs two residual blocks with
+    x2 upsampling (64 -> 128 -> 256), and returns the attribute map plus a
+    zero-initialised 32ch feature residual.  The residual is added at the same
+    '+' where Adapter-F (adapter-skip fusion) is added, i.e. between the region
+    decoder's Upsample and its MLP.
+    """
+
+    def __init__(self, in_ch: int = 256, width: int = 64, out_ch: int = 32,
+                 act: Type[nn.Module] = nn.GELU) -> None:
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv2d(in_ch, width, 1), LayerNorm2d(width), act(),
+        )
+        self.b1 = ResBlock(width)
+        self.up1 = nn.Sequential(
+            nn.Conv2d(width, width, 3, padding=1), LayerNorm2d(width), act(),
+        )
+        self.b2 = ResBlock(width)
+        self.up2 = nn.Sequential(
+            nn.Conv2d(width, width, 3, padding=1), LayerNorm2d(width), act(),
+        )
+        self.head = nn.Conv2d(width, 1, 1)
+        self.res = nn.Sequential(
+            nn.Conv2d(width, out_ch, 1), act(), nn.Conv2d(out_ch, out_ch, 1),
+        )
+        nn.init.zeros_(self.res[-1].weight)
+        nn.init.zeros_(self.res[-1].bias)
+
+    def forward(self, x: torch.Tensor):
+        h = self.proj(x)
+        h = self.b1(h)
+        h = F.interpolate(h, scale_factor=2, mode="bilinear", align_corners=False)
+        h = self.up1(h)
+        h = self.b2(h)
+        h = F.interpolate(h, scale_factor=2, mode="bilinear", align_corners=False)
+        h = self.up2(h)
+        return self.head(h), self.res(h)
+
 class MaskDecoder(nn.Module):
     """Coarse-to-fine, attribute-faithful curve decoder (v17)."""
 
@@ -187,6 +433,7 @@ class MaskDecoder(nn.Module):
         iou_head_depth: int = 3,
         iou_head_hidden_dim: int = 256,
         use_adapter_skip: bool = True,
+        adapter_skip_uniform: bool = False,
         adapter_embed_dim: int = 768,
         use_curve_heads: bool = True,
         curve_head_dim: int = 32,
@@ -196,6 +443,9 @@ class MaskDecoder(nn.Module):
         attr_dim: int = 32,
         detach_aux: bool = True,
         use_sdf: bool = True,
+        curve_mode: str = "integrated",
+        adapter_use_feat: bool = True,
+        adapter_feat_kind: str = "src",
         use_ibn: bool = True,
         max_radius: float = 16.0,
         tau: float = 0.5,
@@ -205,7 +455,11 @@ class MaskDecoder(nn.Module):
         self.transformer_dim = transformer_dim
         self.transformer = transformer
         self.use_adapter_skip = use_adapter_skip
+        self.adapter_skip_uniform = adapter_skip_uniform
         self.use_curve_heads = use_curve_heads
+        self.curve_mode = curve_mode
+        self.adapter_use_feat = adapter_use_feat
+        self.adapter_feat_kind = adapter_feat_kind
         self.use_detail = use_detail
         self.use_sdf = use_sdf
         self.use_ibn = use_ibn
@@ -261,7 +515,7 @@ class MaskDecoder(nn.Module):
         self.feat_dim = feat_dim
         self.attr_dim = attr_dim
 
-        if self.use_detail:
+        if self.use_detail and curve_mode == "integrated":
             self.detail_stem = DetailStem(3, width=32, out256=detail_dim,
                                           out512=detail512_dim, act=activation,
                                           ibnorm=use_ibn)
@@ -272,7 +526,7 @@ class MaskDecoder(nn.Module):
                 nn.Conv2d(detail512_dim, attr_dim, 1), IBNorm2d(attr_dim, use_ibn), activation(),
             )
 
-        if self.use_curve_heads:
+        if self.use_curve_heads and curve_mode == "integrated":
             # low-res ViT evidence for the attribute path (detached: aux losses must
             # not reshape the frozen trunk)
             self.src_proj = nn.Sequential(
@@ -316,6 +570,45 @@ class MaskDecoder(nn.Module):
             ref_in = attr_dim + attr_dim + 3 + (1 if self.use_sdf else 0)
             self.refiner = ConvHead(ref_in, curve_head_dim, 1, 1, activation, False,
                                     zero_init=True)
+
+        if self.use_curve_heads and curve_mode == "fig":
+            self.attr_center = FigAttrBranch(
+                in_ch=transformer_dim, width=64, out_ch=transformer_dim // 8,
+                act=activation)
+            self.attr_width = FigAttrBranch(
+                in_ch=transformer_dim, width=64, out_ch=transformer_dim // 8,
+                act=activation)
+
+        if self.use_curve_heads and curve_mode == "indep":
+            self.plug_center = AttrResidualBranch(
+                in_ch=transformer_dim, hidden=64, out_ch=transformer_dim // 8,
+                act=activation)
+            self.plug_width = AttrResidualBranch(
+                in_ch=transformer_dim, hidden=64, out_ch=transformer_dim // 8,
+                act=activation)
+
+        if self.use_curve_heads and curve_mode == "split":
+            self.curve_split = CurveSplitAdapter(
+                feat_dim=transformer_dim // 8, attr_dim=attr_dim,
+                head_dim=curve_head_dim, use_ibn=use_ibn, act=activation,
+            )
+
+        if self.use_curve_heads and curve_mode == "fusion":
+            self.curve_fusion = CurveFusionAdapter(
+                feat_dim=transformer_dim // 8, attr_dim=attr_dim,
+                head_dim=curve_head_dim, max_radius=max_radius, tau=tau,
+                use_ibn=use_ibn, act=activation,
+            )
+
+        if self.use_curve_heads and curve_mode in ("adapter", "aux"):
+            self.curve_adapter = CurveAdapter(
+                attr_dim=attr_dim, head_dim=curve_head_dim,
+                feat_dim=((transformer_dim if adapter_feat_kind == "src"
+                          else transformer_dim // 8)
+                         if (adapter_use_feat and curve_mode != "aux") else 0),
+                max_radius=max_radius, tau=tau, use_ibn=use_ibn,
+                act=activation,
+            )
 
     # ------------------------------------------------------------------ #
     @property
@@ -371,6 +664,7 @@ class MaskDecoder(nn.Module):
         multimask_output: bool,
         adapter_features: List[torch.Tensor] = None,
         detail_features=None,
+        images: torch.Tensor = None,
     ) -> Dict[str, torch.Tensor]:
         out = self.predict_masks(
             image_embeddings=image_embeddings,
@@ -379,6 +673,7 @@ class MaskDecoder(nn.Module):
             dense_prompt_embeddings=dense_prompt_embeddings,
             adapter_features=adapter_features,
             detail_features=detail_features,
+            images=images,
         )
         mask_slice = slice(1, None) if multimask_output else slice(0, 1)
         out["region"] = out["region"][:, mask_slice, :, :]
@@ -394,6 +689,7 @@ class MaskDecoder(nn.Module):
         dense_prompt_embeddings: torch.Tensor,
         adapter_features: List[torch.Tensor] = None,
         detail_features=None,
+        images: torch.Tensor = None,
     ) -> Dict[str, torch.Tensor]:
         output_tokens = torch.cat([self.iou_token.weight, self.mask_tokens.weight], dim=0)
         output_tokens = output_tokens.unsqueeze(0).expand(sparse_prompt_embeddings.size(0), -1, -1)
@@ -412,18 +708,57 @@ class MaskDecoder(nn.Module):
         upscaled_embedding = self.output_upscaling(src_tok)
 
         if self.use_adapter_skip and adapter_features is not None:
-            weights = []
-            for feat in adapter_features:
-                weights.append(self.adapter_attention(feat.mean(dim=[1, 2])))
-            weights = F.softmax(torch.stack(weights, dim=0), dim=0)
             weighted = torch.zeros_like(adapter_features[0])
-            for feat, wt in zip(adapter_features, weights):
-                weighted = weighted + feat * wt.unsqueeze(-1).unsqueeze(-1)
+            if getattr(self, "adapter_skip_uniform", False):
+                for feat in adapter_features:
+                    weighted = weighted + feat
+                weighted = weighted / float(max(len(adapter_features), 1))
+            else:
+                weights = []
+                for feat in adapter_features:
+                    weights.append(self.adapter_attention(feat.mean(dim=[1, 2])))
+                weights = F.softmax(torch.stack(weights, dim=0), dim=0)
+                for feat, wt in zip(adapter_features, weights):
+                    weighted = weighted + feat * wt.unsqueeze(-1).unsqueeze(-1)
             processed = self.adapter_aggregator(weighted).permute(0, 3, 1, 2)
             if processed.shape[2:] != upscaled_embedding.shape[2:]:
                 processed = F.interpolate(processed, size=upscaled_embedding.shape[2:],
                                           mode="bilinear", align_corners=False)
             upscaled_embedding = upscaled_embedding + processed
+
+        skel_f = width_f = None
+        if self.use_curve_heads and self.curve_mode == "fig":
+            # attribute decoders consume the *image encoder* output
+            enc = image_embeddings.detach()
+            c_map, r_c = self.attr_center(enc)
+            w_map, r_w = self.attr_width(enc)
+            if r_c.shape[-2:] != upscaled_embedding.shape[-2:]:
+                r_c = F.interpolate(r_c, size=upscaled_embedding.shape[-2:],
+                                    mode="bilinear", align_corners=False)
+                r_w = F.interpolate(r_w, size=upscaled_embedding.shape[-2:],
+                                    mode="bilinear", align_corners=False)
+            upscaled_embedding = upscaled_embedding + r_c + r_w
+            skel_f, width_f = c_map, w_map
+
+        if self.use_curve_heads and self.curve_mode == "indep":
+            # detach: attribute losses must not reshape the trunk
+            tok = src_tok.detach()
+            c_map, r_c = self.plug_center(tok)
+            w_map, r_w = self.plug_width(tok)
+            if r_c.shape[-2:] != upscaled_embedding.shape[-2:]:
+                r_c = F.interpolate(r_c, size=upscaled_embedding.shape[-2:],
+                                    mode="bilinear", align_corners=False)
+                r_w = F.interpolate(r_w, size=upscaled_embedding.shape[-2:],
+                                    mode="bilinear", align_corners=False)
+            upscaled_embedding = upscaled_embedding + r_c + r_w
+            skel_f, width_f = c_map, w_map
+
+        if self.use_curve_heads and self.curve_mode == "fusion":
+            upscaled_embedding, skel_f, width_f = self.curve_fusion(
+                upscaled_embedding, images)
+        elif self.use_curve_heads and self.curve_mode == "split":
+            upscaled_embedding, skel_f, width_f = self.curve_split(
+                upscaled_embedding, images)
 
         detail256 = detail512 = None
         if self.use_detail and detail_features is not None:
@@ -457,6 +792,41 @@ class MaskDecoder(nn.Module):
             "masks": masks_ordered[:, 0:1],
         }
         if not self.use_curve_heads:
+            return out
+
+        if self.curve_mode == "aux":
+            # heads are supervised but NOT injected: masks stay the region head
+            ad = self.curve_adapter(masks_ordered[:, 0:1], images, None)
+            out["skeleton"] = ad["skeleton"]
+            out["width"] = ad["width"]
+            out["coarse"] = None
+            out["masks"] = masks_ordered[:, 0:1]
+            return out
+
+        if self.curve_mode in ("fusion", "split", "indep", "fig"):
+            out["skeleton"] = F.interpolate(skel_f, size=(ATTR_SIZE, ATTR_SIZE),
+                                            mode="bilinear", align_corners=False)
+            out["width"] = F.interpolate(width_f, size=(ATTR_SIZE, ATTR_SIZE),
+                                         mode="bilinear", align_corners=False)
+            out["coarse"] = None
+            out["masks"] = masks_ordered[:, 0:1]
+            return out
+
+        if self.curve_mode == "adapter":
+            # plug-in form: only the base mask, the raw image and (optionally)
+            # the 1/4 decoder feature reach the adapter.
+            # detach: attribute losses must not reshape the frozen trunk
+            if not self.adapter_use_feat:
+                feat = None
+            elif self.adapter_feat_kind == "up":
+                feat = upscaled_embedding.detach()
+            else:
+                feat = src_tok.detach()
+            ad = self.curve_adapter(masks_ordered[:, 0:1], images, feat)
+            out["skeleton"] = ad["skeleton"]
+            out["width"] = ad["width"]
+            out["coarse"] = None
+            out["masks"] = ad["masks"]
             return out
 
         # ---- attribute path (detached from the trunk) ----

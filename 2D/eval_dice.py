@@ -174,7 +174,22 @@ def evaluate(args):
                           adaptive_span=args.adaptive_span,
                           adaptive_mode=args.adaptive_mode,
                           adaptive_separate=bool(args.adaptive_separate),
-                          adaptive_scope=args.adaptive_scope)
+                          adaptive_scope=args.adaptive_scope,
+                          use_layer_gate=bool(args.use_layer_gate),
+                          layer_gate_budget=args.layer_gate_budget,
+                          layer_gate_hidden=args.layer_gate_hidden,
+                          use_layer_scale=bool(args.use_layer_scale),
+                          layer_scale_init=args.layer_scale_init,
+                          use_adapter_conv=bool(args.use_adapter_conv),
+                          use_attn_lora=bool(args.use_attn_lora),
+                          attn_lora_rank=args.attn_lora_rank,
+                          use_external_adapter=bool(args.use_external_adapter),
+                          use_internal_adapter=bool(args.use_internal_adapter),
+                          use_adapter_skip=bool(args.use_adapter_skip),
+                          adapter_skip_uniform=bool(args.adapter_skip_uniform),
+                          curve_mode=args.curve_mode,
+                          adapter_use_feat=bool(args.adapter_use_feat),
+                          adapter_feat_kind=args.adapter_feat_kind)
     sam.to(device)
     ckpt = torch.load(args.trained_weights, map_location=device)
     state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
@@ -215,8 +230,10 @@ def evaluate(args):
                 multimask_output=False,
                 adapter_features=adapter_features,
                 detail_features=detail,
+                images=model_input,
             )
-            logits = F.interpolate(decoder_out["masks"], size=original_size[::-1],
+            out_key = "region" if args.eval_region_only else "masks"
+            logits = F.interpolate(decoder_out[out_key], size=original_size[::-1],
                                    mode="bilinear", align_corners=False)
             if args.match_model_res:
                 # evaluate on the 1024 grid the model was trained on
@@ -232,6 +249,18 @@ def evaluate(args):
             d255, _ = dice_iou(pred_bin, true255)
             cl = cldice_metric(pred_bin, true_bin)
             hd = hd95_metric(pred_bin, true_bin)
+
+            if args.save_preds:
+                pdir = os.path.join(args.output_dir, "preds")
+                odir = os.path.join(args.output_dir, "overlay")
+                os.makedirs(pdir, exist_ok=True)
+                os.makedirs(odir, exist_ok=True)
+                Image.fromarray((pred_bin * 255).astype(np.uint8)).save(
+                    os.path.join(pdir, img_name[0]))
+                vis = np.zeros(pred_bin.shape + (3,), dtype=np.uint8)
+                vis[..., 0] = (true_bin * 255).astype(np.uint8)
+                vis[..., 1] = (pred_bin * 255).astype(np.uint8)
+                Image.fromarray(vis).save(os.path.join(odir, img_name[0]))
             dices.append(d)
             ious.append(i)
             dices255.append(d255)
@@ -274,6 +303,8 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir", type=str, default="./results/DSCA")
     parser.add_argument("--tag", type=str, default="tpami")
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--save_preds", type=int, default=0,
+                        help="1 = write binary predictions and GT/pred overlays")
     parser.add_argument("--match_model_res", type=int, default=0,
                         help="1 = also evaluate on the 1024 grid the model is trained on")
     parser.add_argument("--num_workers", type=int, default=4)
@@ -289,4 +320,23 @@ if __name__ == "__main__":
     parser.add_argument("--adaptive_mode", type=str, default="film")
     parser.add_argument("--adaptive_separate", type=int, default=1)
     parser.add_argument("--adaptive_scope", type=str, default="int")
+    parser.add_argument("--use_layer_gate", type=int, default=0)
+    parser.add_argument("--layer_gate_budget", type=float, default=0.5)
+    parser.add_argument("--layer_gate_hidden", type=int, default=32)
+    parser.add_argument("--use_layer_scale", type=int, default=0)
+    parser.add_argument("--layer_scale_init", type=float, default=0.1)
+    parser.add_argument("--use_adapter_conv", type=int, default=0)
+    parser.add_argument("--use_attn_lora", type=int, default=0)
+    parser.add_argument("--attn_lora_rank", type=int, default=32)
+    parser.add_argument("--use_external_adapter", type=int, default=1)
+    parser.add_argument("--use_internal_adapter", type=int, default=1)
+    parser.add_argument("--use_adapter_skip", type=int, default=1)
+    parser.add_argument("--curve_mode", type=str, default="integrated",
+                        choices=["integrated", "adapter", "fusion", "aux", "split", "indep", "fig"])
+    parser.add_argument("--adapter_use_feat", type=int, default=1)
+    parser.add_argument("--adapter_feat_kind", type=str, default="src",
+                        choices=["src", "up"])
+    parser.add_argument("--eval_region_only", type=int, default=0,
+                        help="1 = score the base region head (adapter unplugged)")
+    parser.add_argument("--adapter_skip_uniform", type=int, default=0)
     evaluate(parser.parse_args())
